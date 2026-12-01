@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/arnarg/hs-hub/internal/discovery"
 )
 
 func (e *env) writeStatic(content string) {
@@ -30,7 +32,7 @@ func newStaticEnv(t *testing.T) *env {
 
 func TestStaticRecordsMergedIntoOutput(t *testing.T) {
 	e := newStaticEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	// Static records are not limited to the configured domains.
 	e.writeStatic(`[{"name": "NAS.home.arpa.", "type": "a", "value": "192.168.1.10"}]`)
@@ -48,7 +50,7 @@ func TestStaticRecordsMergedIntoOutput(t *testing.T) {
 
 func TestStaticRecordsWinConflicts(t *testing.T) {
 	e := newStaticEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "fd7a:115c:a1e0::1", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "fd7a:115c:a1e0::1", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com", "db.example.com")
 	e.writeStatic(`[{"name": "db.example.com", "type": "A", "value": "100.64.0.9"}]`)
 
@@ -69,7 +71,7 @@ func TestStaticRecordsWinConflicts(t *testing.T) {
 
 func TestMissingStaticFileHoldsNoRecords(t *testing.T) {
 	e := newStaticEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 
 	e.round(e.hub())
@@ -103,7 +105,7 @@ func TestInvalidStaticRecordsSkipped(t *testing.T) {
 
 func TestRefreshStaticPicksUpChangesWithoutFetching(t *testing.T) {
 	e := newStaticEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)

@@ -1,19 +1,24 @@
 { lib, buildGoModule }:
 buildGoModule {
   pname = "hs-hub";
-  version = "0.1.0";
+  version = "0.2.0";
 
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../go.mod
-      ../main.go
+      ../cmd
       ../internal
     ];
   };
 
   # Standard library only.
   vendorHash = null;
+
+  subPackages = [
+    "cmd/hs-hub"
+    "cmd/hs-prom-sd"
+  ];
 
   env.CGO_ENABLED = 0;
   ldflags = [
@@ -22,7 +27,7 @@ buildGoModule {
   ];
 
   meta = {
-    description = "Publishes services announced by tailnet nodes as Headscale extra DNS records";
+    description = "Publishes services announced by tailnet nodes as Headscale extra DNS records and Prometheus targets";
     mainProgram = "hs-hub";
     platforms = lib.platforms.linux;
   };

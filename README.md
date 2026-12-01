@@ -4,6 +4,8 @@ Publishes services announced by tailnet nodes as [Headscale](https://github.com/
 
 Adding a service only means rebuilding the machine that runs it. The Headscale host never needs a redeploy.
 
+The same manifests can announce Prometheus metrics endpoints, which [hs-prom-sd](#hs-prom-sd) turns into scrape targets.
+
 ## How it works
 
 ```
@@ -43,6 +45,14 @@ A name is published only if:
 - no other node already claimed it. Conflicts go to the node whose host name sorts first, and are logged.
 
 Names are case-insensitive and a trailing dot is ignored.
+
+A manifest can also announce Prometheus metrics endpoints for [hs-prom-sd](#hs-prom-sd). hs-hub ignores them, and fields it doesn't know:
+
+```json
+{"services": ["reader.example.com"], "metrics": [{"job": "node", "port": 9100}]}
+```
+
+A manifest that isn't valid JSON, or has a field of the wrong type, counts as a failed fetch for both tools.
 
 ## Static records
 
@@ -182,6 +192,64 @@ in
 }
 ```
 
+## hs-prom-sd
+
+`hs-prom-sd` is a second binary in this repository that turns the `metrics` part of the same manifests into a Prometheus [`file_sd`](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#file_sd_config) targets file. Run it on the Prometheus host. It finds nodes the same way as the hub, through the local tailscaled, so it doesn't depend on the Headscale host, and adding a scrape target only means rebuilding the machine that runs the exporter.
+
+```
+ service host (tag:server)                     Prometheus host (tag:monitoring)
+┌─────────────────────────────┐   tailnet    ┌──────────────────────────────────┐
+│ node exporter :9100         │ ◄── scrape ─ │ prometheus ◄─ watches ─┐         │
+│ Caddy :7777 /services.json  │ ◄─── GET ─── │ hs-prom-sd  → targets.json ──┘   │
+└─────────────────────────────┘              └──────────────────────────────────┘
+```
+
+Each entry in `metrics` is:
+
+| Field | | |
+| --- | --- | --- |
+| `job` | required | The `job` label. Letters, digits, `_`, `-` and `.`, starting with a letter or `_`, at most 64 characters. Once per node. |
+| `port` | required | Port of the endpoint on the node's tailnet address. |
+| `path` | `/metrics` | HTTP path, without a query string. |
+
+Every round (default 30s) it writes one target group per valid endpoint, addressed at the node's tailnet IP (IPv4 preferred) as reported by tailscaled, never an address from the manifest, so a node can only point Prometheus at ports on itself:
+
+```json
+[{"targets": ["100.64.0.3:9100"], "labels": {"job": "node", "instance": "terra", "__metrics_path__": "/metrics"}}]
+```
+
+`instance` is the node's host name. Labels set by service discovery take precedence over the scrape config's `job_name`, so one scrape config covers every job. Prometheus watches the file and picks up changes immediately.
+
+Invalid endpoints are skipped and logged once. Failures behave as in the [table above](#failure-behaviour), with targets in place of names: an unreachable node's targets are kept for `-grace`, during which Prometheus keeps scraping it and `up` drops to 0.
+
+It takes the same flags as hs-hub, except `-output` is the targets file, and there are no name or static records flags.
+
+### Tailnet policy
+
+The Prometheus host must reach the manifests and the metrics ports:
+
+```hujson
+"tagOwners": {
+  "tag:monitoring": ["group:admin"],
+},
+"acls": [
+  { "action": "accept", "src": ["tag:monitoring"], "dst": ["tag:server:7777", "tag:server:9100-9999"] },
+],
+```
+
+### NixOS
+
+`nix/module.nix` (and `nixosModules.default`) defines both `services.hs-hub` and `services.hs-prom-sd`. With `services.prometheus` enabled on the same host, the module adds a scrape config reading the targets file:
+
+```nix
+{
+  services.prometheus.enable = true;
+  services.hs-prom-sd.enable = true;
+}
+```
+
+With an impermanent root, persist `/var/lib/hs-prom-sd`.
+
 ## Development
 
 ```
@@ -191,4 +259,4 @@ CGO_ENABLED=1 go test -race ./...
 nix build
 ```
 
-The hub depends only on the Go standard library. It talks to tailscaled's LocalAPI socket directly instead of importing `tailscale.com`.
+Both binaries depend only on the Go standard library. It talks to tailscaled's LocalAPI socket directly instead of importing `tailscale.com`.

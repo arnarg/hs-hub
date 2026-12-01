@@ -18,17 +18,27 @@
         default = hs-hub;
       });
 
-      nixosModules = rec {
-        hs-hub =
-          { pkgs, ... }:
-          {
-            imports = [ ./nix/module.nix ];
-            services.hs-hub.package =
-              nixpkgs.lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.hs-hub;
-          };
-        default = hs-hub;
-      };
+      # Both modules share one package, which holds both binaries.
+      nixosModules =
+        let
+          withPackage =
+            module: services:
+            { pkgs, ... }:
+            {
+              imports = [ module ];
+              services = nixpkgs.lib.genAttrs services (_: {
+                package = nixpkgs.lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.hs-hub;
+              });
+            };
+        in
+        {
+          hs-hub = withPackage ./nix/hs-hub.nix [ "hs-hub" ];
+          hs-prom-sd = withPackage ./nix/hs-prom-sd.nix [ "hs-prom-sd" ];
+          default = withPackage ./nix/module.nix [
+            "hs-hub"
+            "hs-prom-sd"
+          ];
+        };
 
       checks = forAllSystems (pkgs: {
         inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) hs-hub;

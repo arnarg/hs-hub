@@ -9,7 +9,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/arnarg/hs-hub/internal/hub"
+	"github.com/arnarg/hs-hub/internal/discovery"
 )
 
 // Trimmed from a real `tailscale status --json`.
@@ -71,7 +71,7 @@ func TestPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slices.SortFunc(peers, func(a, b hub.Peer) int {
+	slices.SortFunc(peers, func(a, b discovery.Peer) int {
 		if a.ID < b.ID {
 			return -1
 		}

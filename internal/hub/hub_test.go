@@ -6,55 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/arnarg/hs-hub/internal/discovery"
+	"github.com/arnarg/hs-hub/internal/discovery/discoverytest"
 )
 
-type fakePeers struct {
-	peers []Peer
-	err   error
-}
-
-func (f *fakePeers) Peers(context.Context) ([]Peer, error) { return f.peers, f.err }
-
-type fakeFetcher struct {
-	mu      sync.Mutex
-	answers map[netip.Addr][]string // missing address means fetch fails
-}
-
-func (f *fakeFetcher) Fetch(_ context.Context, addr netip.Addr) ([]string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	names, ok := f.answers[addr]
-	if !ok {
-		return nil, errors.New("connection refused")
-	}
-	return names, nil
-}
-
-func peer(id, host, v4, v6 string, tags ...string) Peer {
-	p := Peer{ID: id, HostName: host, Tags: tags}
-	if v4 != "" {
-		p.IPs = append(p.IPs, netip.MustParseAddr(v4))
-	}
-	if v6 != "" {
-		p.IPs = append(p.IPs, netip.MustParseAddr(v6))
-	}
-	return p
-}
+// Peer is shorthand for the test helper.
+var peer = discoverytest.Peer
 
 type env struct {
 	t       *testing.T
 	dir     string
+	dcfg    discovery.Config
 	cfg     Config
-	peers   *fakePeers
-	fetcher *fakeFetcher
+	peers   *discoverytest.Peers
+	fetcher *discoverytest.Fetcher
 	clock   time.Time
 	logs    bytes.Buffer
 }
@@ -65,42 +37,47 @@ func newEnv(t *testing.T) *env {
 	return &env{
 		t:   t,
 		dir: dir,
+		dcfg: discovery.Config{
+			Tag:       "tag:server",
+			Grace:     10 * time.Minute,
+			StatePath: filepath.Join(dir, "state.json"),
+		},
 		cfg: Config{
-			Tag:            "tag:server",
 			Domains:        []string{"example.com"},
 			ExcludeDomains: []string{"ts.example.com"},
 			Reserved:       []string{"hs.example.com"},
-			Grace:          10 * time.Minute,
 			OutputPath:     filepath.Join(dir, "records.json"),
-			StatePath:      filepath.Join(dir, "state.json"),
 		},
-		peers:   &fakePeers{},
-		fetcher: &fakeFetcher{answers: map[netip.Addr][]string{}},
+		peers:   &discoverytest.Peers{},
+		fetcher: &discoverytest.Fetcher{},
 		clock:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 }
 
 func (e *env) hub() *Hub {
 	e.t.Helper()
-	h, err := New(e.cfg, e.peers, e.fetcher, slog.New(slog.NewTextHandler(&e.logs, nil)))
+	log := slog.New(slog.NewTextHandler(&e.logs, nil))
+	dcfg := e.dcfg
+	dcfg.Now = func() time.Time { return e.clock }
+	tr, err := discovery.New(dcfg, e.peers, e.fetcher, log)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	h.now = func() time.Time { return e.clock }
+	cfg := e.cfg
+	cfg.Domains = slices.Clone(cfg.Domains)
+	cfg.ExcludeDomains = slices.Clone(cfg.ExcludeDomains)
+	h, err := New(cfg, tr, log)
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	return h
 }
 
 func (e *env) serve(ip string, names ...string) {
-	e.fetcher.mu.Lock()
-	defer e.fetcher.mu.Unlock()
-	e.fetcher.answers[netip.MustParseAddr(ip)] = names
+	e.fetcher.Serve(ip, discovery.Manifest{Services: names})
 }
 
-func (e *env) down(ip string) {
-	e.fetcher.mu.Lock()
-	defer e.fetcher.mu.Unlock()
-	delete(e.fetcher.answers, netip.MustParseAddr(ip))
-}
+func (e *env) down(ip string) { e.fetcher.Down(ip) }
 
 func (e *env) round(h *Hub) {
 	e.t.Helper()
@@ -134,7 +111,7 @@ func (e *env) names() []string {
 
 func TestRoundWritesRecordsForTaggedNodes(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{
+	e.peers.List = []discovery.Peer{
 		peer("n1", "lab", "100.64.0.1", "fd7a:115c:a1e0::1", "tag:server"),
 		peer("n2", "laptop", "100.64.0.2", "", "tag:other"),
 	}
@@ -169,7 +146,7 @@ func TestEmptyTailnetWritesEmptyArray(t *testing.T) {
 
 func TestRejectsDisallowedNames(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1",
 		"ok.example.com",
 		"example.com",          // apex
@@ -192,7 +169,7 @@ func TestRejectsDisallowedNames(t *testing.T) {
 
 func TestConflictsResolvedByHostName(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{
+	e.peers.List = []discovery.Peer{
 		peer("n2", "zeta", "100.64.0.2", "", "tag:server"),
 		peer("n1", "alpha", "100.64.0.1", "", "tag:server"),
 	}
@@ -213,7 +190,7 @@ func TestConflictsResolvedByHostName(t *testing.T) {
 
 func TestUnreachableNodeKeptUntilGraceExpires(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)
@@ -234,12 +211,12 @@ func TestUnreachableNodeKeptUntilGraceExpires(t *testing.T) {
 
 func TestNodeLeavingTailnetKeptUntilGraceExpires(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)
 
-	e.peers.peers = nil
+	e.peers.List = nil
 	e.round(h)
 	if got := e.names(); !slices.Equal(got, []string{"reader.example.com"}) {
 		t.Fatalf("within grace: names = %v", got)
@@ -254,12 +231,12 @@ func TestNodeLeavingTailnetKeptUntilGraceExpires(t *testing.T) {
 
 func TestNodeLosingTagDroppedImmediately(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)
 
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "")}
 	e.round(h)
 	if got := e.names(); len(got) != 0 {
 		t.Fatalf("names = %v, want none", got)
@@ -268,13 +245,13 @@ func TestNodeLosingTagDroppedImmediately(t *testing.T) {
 
 func TestPeerListFailureChangesNothing(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)
 
 	// tailscaled is down for longer than the grace period.
-	e.peers.err = errors.New("socket gone")
+	e.peers.Err = errors.New("socket gone")
 	e.clock = e.clock.Add(time.Hour)
 	if err := h.Round(context.Background()); err == nil {
 		t.Fatal("expected error")
@@ -286,7 +263,7 @@ func TestPeerListFailureChangesNothing(t *testing.T) {
 
 func TestManifestUpdatesReplaceNames(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "a.example.com", "b.example.com")
 	h := e.hub()
 	e.round(h)
@@ -300,7 +277,7 @@ func TestManifestUpdatesReplaceNames(t *testing.T) {
 
 func TestStateSurvivesRestart(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	e.round(e.hub())
 
@@ -315,7 +292,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 
 func TestRecordsFileRepairedAndNotRewrittenNeedlessly(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	h := e.hub()
 	e.round(h)
@@ -344,7 +321,7 @@ func TestRecordsFileRepairedAndNotRewrittenNeedlessly(t *testing.T) {
 
 func TestNoTempFilesLeftBehind(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.serve("100.64.0.1", "reader.example.com")
 	e.round(e.hub())
 
@@ -362,23 +339,9 @@ func TestNoTempFilesLeftBehind(t *testing.T) {
 	}
 }
 
-func TestFetchUsesIPv4(t *testing.T) {
-	got, ok := fetchAddr([]netip.Addr{netip.MustParseAddr("fd7a:115c:a1e0::1"), netip.MustParseAddr("100.64.0.1")})
-	if !ok || got != netip.MustParseAddr("100.64.0.1") {
-		t.Fatalf("fetchAddr = %v, %v", got, ok)
-	}
-	got, ok = fetchAddr([]netip.Addr{netip.MustParseAddr("fd7a:115c:a1e0::1")})
-	if !ok || !got.Is6() {
-		t.Fatalf("fetchAddr IPv6 only = %v, %v", got, ok)
-	}
-	if _, ok := fetchAddr(nil); ok {
-		t.Fatal("fetchAddr(nil) succeeded")
-	}
-}
-
 func TestFetchFailureLoggedOnlyOnTransition(t *testing.T) {
 	e := newEnv(t)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	h := e.hub()
 	failures := func() int { return strings.Count(e.logs.String(), "fetching manifest failed") }
 
@@ -404,9 +367,9 @@ func TestFetchFailureLoggedOnlyOnTransition(t *testing.T) {
 	}
 
 	// Leaving and rejoining the tailnet resets the failure state.
-	e.peers.peers = nil
+	e.peers.List = nil
 	e.round(h)
-	e.peers.peers = []Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
+	e.peers.List = []discovery.Peer{peer("n1", "lab", "100.64.0.1", "", "tag:server")}
 	e.round(h)
 	if got := failures(); got != 3 {
 		t.Fatalf("failures logged = %d, want 3", got)

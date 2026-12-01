@@ -14,7 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 
-	"github.com/arnarg/hs-hub/internal/hub"
+	"github.com/arnarg/hs-hub/internal/discovery"
 )
 
 // DefaultSocket is tailscaled's LocalAPI socket on Linux.
@@ -23,7 +23,7 @@ const DefaultSocket = "/run/tailscale/tailscaled.sock"
 // tailscaled rejects LocalAPI requests with any other Host header.
 const localAPIHost = "local-tailscaled.sock"
 
-// Client implements hub.PeerSource.
+// Client implements discovery.PeerSource.
 type Client struct {
 	http *http.Client
 }
@@ -56,7 +56,7 @@ type status struct {
 }
 
 // Peers returns the local node followed by all peers in the netmap.
-func (c *Client) Peers(ctx context.Context) ([]hub.Peer, error) {
+func (c *Client) Peers(ctx context.Context) ([]discovery.Peer, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+localAPIHost+"/localapi/v0/status", nil)
 	if err != nil {
 		return nil, err
@@ -80,7 +80,7 @@ func (c *Client) Peers(ctx context.Context) ([]hub.Peer, error) {
 		return nil, fmt.Errorf("tailscaled is not running (state %q)", st.BackendState)
 	}
 
-	peers := make([]hub.Peer, 0, len(st.Peer)+1)
+	peers := make([]discovery.Peer, 0, len(st.Peer)+1)
 	if st.Self != nil {
 		peers = append(peers, toPeer(st.Self))
 	}
@@ -92,8 +92,8 @@ func (c *Client) Peers(ctx context.Context) ([]hub.Peer, error) {
 	return peers, nil
 }
 
-func toPeer(p *peerStatus) hub.Peer {
-	return hub.Peer{
+func toPeer(p *peerStatus) discovery.Peer {
+	return discovery.Peer{
 		ID:       p.ID,
 		HostName: p.HostName,
 		IPs:      p.TailscaleIPs,
